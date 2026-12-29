@@ -32,6 +32,7 @@
 | 🪟 **无黑窗** | 用 VBS 以图形方式启动，全程**不会出现黑色控制台窗口** |
 | 🎨 **自带图标** | 同一枚 logo 贯穿：桌面快捷方式、窗口标题栏、**任务栏按钮**、**界面左上角标题区**，弹窗标题栏也一致 |
 | 📄 **操作留痕** | 每次清理都会在桌面根目录生成一份日志，记录删除方式与文件清单 |
+| 🧲 **自动补齐** | 删除完成后自动把桌面剩余图标按原网格排紧，补齐被删文件留下的空位（底栏勾选，默认开启） |
 
 ### 📸 界面预览
 
@@ -91,7 +92,9 @@ powershell -ExecutionPolicy Bypass -STA -File .\src\DesktopCleanup.ps1
    - 「建议删除」默认已勾选
    - 「可能误删」默认**未勾选**，需要你手动确认
 4. 想连回收站都不经过？勾选顶部「彻底删除」——主按钮会变成红色的 **「永久删除所选文件」**
-5. 点击主按钮，确认弹窗后完成清理
+5. 底栏的「删除后自动排列图标补齐缺口」默认已勾选：清理完成后，桌面剩余图标会按原来的行列自动排紧，
+   填掉被删文件留下的空位；不想让图标移动就取消勾选
+6. 点击主按钮，确认弹窗后完成清理
 
 ### 🔍 判定规则：什么算「一个月没打开过」
 
@@ -118,6 +121,7 @@ powershell -ExecutionPolicy Bypass -STA -File .\src\DesktopCleanup.ps1
 - 只有勾选「彻底删除」才会**永久删除，不可恢复**；确认弹窗会红色警告。
 - 清理前会检查文件是否被占用，被占用的文件会自动跳过并记入日志。
 - 每次清理都会在**桌面根目录**生成一份 `桌面清理助手-清理日志-*.txt`，记录每个文件的方式、时间与结果。
+- 「删除后自动排列图标补齐缺口」只调整**桌面图标的位置**，不会改动任何文件内容，也不会增删图标；取消勾选后桌面保持原样。
 - 本工具**只扫描当前用户自己的桌面**，不会碰其它用户目录与系统目录。
 
 ### ❓ 故障排查
@@ -180,6 +184,7 @@ desktop-cleanup-assistant/
 | 🪟 **No console window** | Launched through a VBS stub, so **no black console window ever appears** |
 | 🎨 **Branded icon** | One logo everywhere: desktop shortcut, window title bar, **taskbar button**, **the app header**, and dialog title bars |
 | 📄 **Audit log** | Every cleanup writes a log file to the desktop root |
+| 🧲 **Automatic gap filling** | After a cleanup, remaining desktop icons are re-packed into the existing grid so deleted files leave no holes (footer option, on by default) |
 
 ### 📸 Screenshots
 
@@ -221,6 +226,8 @@ supporting files visible, or `-Uninstall` to remove everything again (your own f
   the confirmation dialog warns accordingly.
 - Files that are in use are skipped automatically and recorded in the log.
 - A `桌面清理助手-清理日志-*.txt` report is written to the desktop root after every cleanup.
+- "删除后自动排列图标补齐缺口" (auto-arrange to fill gaps) only moves **desktop icon positions** — it never
+  touches file contents and never adds or removes icons. Untick it to leave the layout untouched.
 - Only the current user's own desktop is ever scanned.
 
 ### ❓ Troubleshooting

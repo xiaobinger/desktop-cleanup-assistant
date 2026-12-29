@@ -7,6 +7,7 @@
         建议删除（临时 / 日志 / 缓存 / 空文件）      -> 默认勾选
         可能误删（工作文档 / 安装包 / 素材等）        -> 默认不勾选，由人工确认
     确认后，被勾选的文件移入回收站（可随时还原），也可选择彻底删除，并保存清理日志。
+    勾选「删除后自动排列图标补齐缺口」后，删除完成会把桌面剩余图标按原网格排紧，填掉空位。
 
     判定基准：
     资源管理器渲染桌面图标时会成批打开文件，把「最后访问时间」刷成同一时刻，
@@ -120,6 +121,224 @@ function Test-FileLocked {
     } catch {
         return $true
     }
+}
+
+# ============================ 桌面图标补齐 ============================
+# 「删除后自动排列图标补齐缺口」：删除文件后桌面会留下空格子。
+# 这里直接读桌面 SysListView32 里图标的坐标（资源管理器不提供其它接口），
+# 按原有网格「列优先、保持原有行数」把剩余图标排紧，从而补上删除留下的缺口。
+# 注意：LVM_ARRANGE(0x1016) 在自由排布的桌面上实测完全无效，所以自己算网格。
+$script:DeskGridType   = $null
+$script:DeskGridSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class DeskIconGrid {
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr child, string cls, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr addr, IntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr h, IntPtr addr, IntPtr size, uint type);
+    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, out POINT buf, int size, out IntPtr read);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr r, IntPtr rg, uint f);
+
+    static IntPtr FindDesktopListView() {
+        IntPtr prog = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);
+        IntPtr dv = IntPtr.Zero;
+        if (prog != IntPtr.Zero) dv = FindWindowEx(prog, IntPtr.Zero, "SHELLDLL_DefView", null);
+        if (dv == IntPtr.Zero) {
+            IntPtr w = IntPtr.Zero;
+            while ((w = FindWindowEx(IntPtr.Zero, w, "WorkerW", null)) != IntPtr.Zero) {
+                IntPtr d2 = FindWindowEx(w, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (d2 != IntPtr.Zero) { dv = d2; break; }
+            }
+        }
+        if (dv == IntPtr.Zero) return IntPtr.Zero;
+        return FindWindowEx(dv, IntPtr.Zero, "SysListView32", null);
+    }
+
+    // 返回每个图标的 "索引\tX\tY"；找不到桌面图标列表时返回空列表
+    public static List<string> ReadPositions() {
+        var res = new List<string>();
+        IntPtr lv = FindDesktopListView();
+        if (lv == IntPtr.Zero) return res;
+        int pid; GetWindowThreadProcessId(lv, out pid);
+        IntPtr hp = OpenProcess(0x001F0FFF, false, pid);
+        if (hp == IntPtr.Zero) return res;
+        try {
+            int count = (int)SendMessage(lv, 0x1004, IntPtr.Zero, IntPtr.Zero);
+            IntPtr remotePoint = VirtualAllocEx(hp, IntPtr.Zero, (IntPtr)8, 0x3000, 0x04);
+            if (remotePoint == IntPtr.Zero) return res;
+            try {
+                for (int i = 0; i < count; i++) {
+                    SendMessage(lv, 0x1010, (IntPtr)i, remotePoint);
+                    POINT pt; IntPtr rd;
+                    if (!ReadProcessMemory(hp, remotePoint, out pt, 8, out rd)) continue;
+                    res.Add(i + "\t" + pt.X + "\t" + pt.Y);
+                }
+            } finally {
+                VirtualFreeEx(hp, remotePoint, IntPtr.Zero, 0x8000);
+            }
+        } finally {
+            CloseHandle(hp);
+        }
+        return res;
+    }
+
+    public static int Count() {
+        IntPtr lv = FindDesktopListView();
+        if (lv == IntPtr.Zero) return -1;
+        return (int)SendMessage(lv, 0x1004, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static void SetPosition(int index, int x, int y) {
+        IntPtr lv = FindDesktopListView();
+        if (lv == IntPtr.Zero) return;
+        IntPtr lp = (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+        SendMessage(lv, 0x100F, (IntPtr)index, lp);
+    }
+
+    public static void Redraw() {
+        IntPtr lv = FindDesktopListView();
+        if (lv != IntPtr.Zero) RedrawWindow(lv, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0080 | 0x0100);
+    }
+}
+'@
+
+function Initialize-DeskIconGrid {
+    if ($script:DeskGridType) { return $true }
+    try {
+        if (-not ('DeskIconGrid' -as [type])) {
+            Add-Type -TypeDefinition $script:DeskGridSource -Language CSharp -ErrorAction Stop
+        }
+        $script:DeskGridType = [DeskIconGrid]
+        return ($null -ne $script:DeskGridType)
+    } catch {
+        return $false
+    }
+}
+
+# 网格步长：图标都吸附在网格上，相邻坐标差的最小值就是步长（缺口只会让差值成倍变大）
+function Get-GridStep {
+    param([int[]]$Values)
+    $u = @($Values | Sort-Object -Unique)
+    if ($u.Count -lt 2) { return 0 }
+    $min = [int]::MaxValue
+    for ($i = 1; $i -lt $u.Count; $i++) {
+        $d = [int]($u[$i] - $u[$i - 1])
+        if ($d -gt 0 -and $d -lt $min) { $min = $d }
+    }
+    if ($min -eq [int]::MaxValue) { return 0 }
+    return $min
+}
+
+# 等删除后的桌面图标数量稳定（资源管理器是异步移除图标的），最多等 5 秒
+function Wait-DeskIconSettled {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $prev = -1
+    $stable = 0
+    while ($sw.ElapsedMilliseconds -lt 5000) {
+        $c = [DeskIconGrid]::Count()
+        if ($c -lt 0) { return $false }
+        if ($c -eq $prev) { $stable++ } else { $stable = 0 }
+        if ($stable -ge 2 -and $sw.ElapsedMilliseconds -ge 500) { break }
+        $prev = $c
+        Start-Sleep -Milliseconds 250
+    }
+    return $true
+}
+
+# 补齐桌面缺口：把剩余图标按原网格排紧
+# 返回 @{ Ok = 是否找到桌面图标列表; Moved = 需要移动的图标数; Message = 失败原因 }
+function Invoke-DesktopGapFill {
+    $result = @{ Ok = $false; Moved = 0; Message = '' }
+    if (-not (Initialize-DeskIconGrid)) { $result.Message = '无法加载桌面图标接口'; return $result }
+    if (-not (Wait-DeskIconSettled)) { $result.Message = '找不到桌面图标列表'; return $result }
+
+    $plan = $null
+    $rows = 0
+    # 目标格可能暂时被还没挪走的图标占着，所以应用后要重读校验、没到位的重试
+    for ($round = 0; $round -lt 6; $round++) {
+        $snap = New-Object System.Collections.Generic.List[object]
+        foreach ($line in [DeskIconGrid]::ReadPositions()) {
+            $p = $line -split "`t"
+            if ($p.Count -ge 3) {
+                $snap.Add([pscustomobject]@{ Idx = [int]$p[0]; X = [int]$p[1]; Y = [int]$p[2] })
+            }
+        }
+        if ($snap.Count -lt 2) { $result.Ok = $true; return $result }
+
+        if ($null -eq $plan) {
+            $xs = @($snap | ForEach-Object { $_.X } | Sort-Object -Unique)
+            $ys = @($snap | ForEach-Object { $_.Y } | Sort-Object -Unique)
+            $ox = [int]$xs[0]
+            $oy = [int]$ys[0]
+            $stepX = Get-GridStep $xs
+            $stepY = Get-GridStep $ys
+            # 保持原有形状：以当前占用的行数为列高（单行时 rows=1，单列时 rows=图标数）
+            $rows = $ys.Count
+            if ($rows -lt 1) { $rows = 1 }
+
+            # 列优先：同一列自上而下，再排下一列
+            $ordered = @($snap | Sort-Object `
+                @{ Expression = { if ($stepX -gt 0) { [int][Math]::Round(($_.X - $ox) / $stepX) } else { 0 } } }, `
+                @{ Expression = { $_.Y } }, `
+                @{ Expression = { $_.X } }, `
+                @{ Expression = { $_.Idx } })
+            $plan = New-Object System.Collections.Generic.List[object]
+            for ($i = 0; $i -lt $ordered.Count; $i++) {
+                $c = [int][Math]::Floor($i / $rows)
+                $r = $i % $rows
+                $tx = if ($stepX -gt 0) { $ox + $c * $stepX } else { $ox }
+                $ty = if ($stepY -gt 0) { $oy + $r * $stepY } else { $oy }
+                $plan.Add([pscustomobject]@{
+                    Idx   = $ordered[$i].Idx
+                    FromX = $ordered[$i].X; FromY = $ordered[$i].Y
+                    ToX   = $tx;            ToY   = $ty
+                })
+            }
+            $result.Moved = @($plan | Where-Object { $_.FromX -ne $_.ToX -or $_.FromY -ne $_.ToY }).Count
+        }
+
+        $cur = @{}
+        foreach ($s in $snap) { $cur[$s.Idx] = $s }
+        $pending = 0
+        foreach ($m in $plan) {
+            $now = $cur[$m.Idx]
+            if ($null -eq $now) { continue }
+            if ($now.X -ne $m.ToX -or $now.Y -ne $m.ToY) {
+                [DeskIconGrid]::SetPosition($m.Idx, $m.ToX, $m.ToY)
+                $pending++
+            }
+        }
+        if ($pending -eq 0) { break }
+        Start-Sleep -Milliseconds 350
+        [DeskIconGrid]::Redraw()
+        Start-Sleep -Milliseconds 250
+    }
+
+    # 最后再核对一次：个别图标可能仍被还没挪走的图标占着位
+    if ($plan) {
+        $final = @{}
+        foreach ($line in [DeskIconGrid]::ReadPositions()) {
+            $p = $line -split "`t"
+            if ($p.Count -ge 3) { $final[[int]$p[0]] = [pscustomobject]@{ X = [int]$p[1]; Y = [int]$p[2] } }
+        }
+        $left = 0
+        foreach ($m in $plan) {
+            $now = $final[$m.Idx]
+            if ($null -ne $now -and ($now.X -ne $m.ToX -or $now.Y -ne $m.ToY)) { $left++ }
+        }
+        if ($left -gt 0) { $result.Message = ('{0} 个图标未能到位' -f $left) }
+    }
+
+    $result.Ok = $true
+    return $result
 }
 
 # ============================ 扫描（流式，内存友好） ============================
@@ -549,7 +768,7 @@ function Show-CleanupWindow {
     # ---------- 底部操作栏 ----------
     $footer = New-Object System.Windows.Forms.Panel
     $footer.Dock      = [System.Windows.Forms.DockStyle]::Bottom
-    $footer.Height    = 68
+    $footer.Height    = 96
     $footer.BackColor = $script:C.Card
     $footer.Add_Paint({
         param($s, $e)
@@ -562,7 +781,7 @@ function Show-CleanupWindow {
     $status = New-Object System.Windows.Forms.Label
     $status.Font      = New-UiFont 10 ([System.Drawing.FontStyle]::Bold)
     $status.ForeColor = $script:C.Text
-    $status.Location  = New-Object System.Drawing.Point(22, 25)
+    $status.Location  = New-Object System.Drawing.Point(22, 36)
     $status.Size      = New-Object System.Drawing.Size(370, 24)
     $footer.Controls.Add($status)
 
@@ -570,7 +789,7 @@ function Show-CleanupWindow {
     $chkLog.Text     = '保存清理日志到桌面'
     $chkLog.Checked  = $true
     $chkLog.AutoSize = $true
-    $chkLog.Location = New-Object System.Drawing.Point(396, 27)
+    $chkLog.Location = New-Object System.Drawing.Point(396, 20)
     $chkLog.ForeColor = $script:C.Text
     $footer.Controls.Add($chkLog)
 
@@ -579,17 +798,26 @@ function Show-CleanupWindow {
     $chkPerm.Text     = '彻底删除（不入回收站）'
     $chkPerm.Checked  = $false
     $chkPerm.AutoSize = $true
-    $chkPerm.Location = New-Object System.Drawing.Point(545, 27)
+    $chkPerm.Location = New-Object System.Drawing.Point(545, 20)
     $chkPerm.ForeColor = $script:C.Text
     $footer.Controls.Add($chkPerm)
 
+    # 删除后自动补齐：把剩余的桌面图标按原网格排紧，填掉被删文件留下的空位
+    $chkGap = New-Object System.Windows.Forms.CheckBox
+    $chkGap.Text     = '删除后自动排列图标补齐缺口'
+    $chkGap.Checked  = $true
+    $chkGap.AutoSize = $true
+    $chkGap.Location = New-Object System.Drawing.Point(396, 50)
+    $chkGap.ForeColor = $script:C.Text
+    $footer.Controls.Add($chkGap)
+
     $btnCancel = New-FlatButton -Text '取消' -Width 84 -Height 36
-    $btnCancel.Location   = New-Object System.Drawing.Point(706, 16)
+    $btnCancel.Location   = New-Object System.Drawing.Point(706, 30)
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $footer.Controls.Add($btnCancel)
 
     $btnDelete = New-FlatButton -Text '清理所选文件' -Width 184 -Height 36 -Primary
-    $btnDelete.Location = New-Object System.Drawing.Point(800, 16)
+    $btnDelete.Location = New-Object System.Drawing.Point(800, 30)
     $footer.Controls.Add($btnDelete)
 
     # ---------- 文件列表 ----------
@@ -901,6 +1129,41 @@ function Show-CleanupWindow {
         Update-Status
         $empty.Visible = ($lv.Items.Count -eq 0)
 
+        # ---- 删除后自动排列桌面图标：补齐缺口 ----
+        $gapState = 'off'   # off / done / failed
+        $gapMoved = 0
+        $gapNote  = ''
+        if ($okCount -gt 0 -and $chkGap.Checked) {
+            $status.Text = '正在补齐桌面缺口…'
+            $form.UseWaitCursor = $true
+            [System.Windows.Forms.Application]::DoEvents()
+            try {
+                $gap = Invoke-DesktopGapFill
+                if ($gap.Ok) {
+                    $gapState = 'done'
+                    $gapMoved = [int]$gap.Moved
+                    if ($gapMoved -gt 0) {
+                        $gapNote = ('已自动排列桌面图标补齐缺口（移动 {0} 个图标）。' -f $gapMoved)
+                    } else {
+                        $gapNote = '桌面图标无需调整（没有需要补齐的缺口）。'
+                    }
+                    if ($gap.Message) { $gapNote += ('；' + $gap.Message + '。') }
+                } else {
+                    $gapState = 'failed'
+                    $gapNote  = '桌面缺口补齐失败：' + $gap.Message
+                }
+            } catch {
+                $gapState = 'failed'
+                $gapNote  = '桌面缺口补齐失败：' + $_.Exception.Message
+            } finally {
+                $form.UseWaitCursor = $false
+                [System.Windows.Forms.Application]::DoEvents()
+                Update-Status
+            }
+            $logLines.Add('')
+            $logLines.Add(('[补齐] ' + $gapNote))
+        }
+
         # ---- 日志 ----
         $logPath = $null
         if ($chkLog.Checked) {
@@ -922,6 +1185,7 @@ function Show-CleanupWindow {
             $body = ('成功移入回收站 {0} 个文件，释放 {1}。' -f $okCount, (Format-Size $okSize))
         }
         if ($failCount -gt 0) { $body += [Environment]::NewLine + ('{0} 个文件删除失败{1}（详见日志）。' -f $failCount, [Environment]::NewLine) }
+        if ($gapState -eq 'done' -or $gapState -eq 'failed') { $body += [Environment]::NewLine + '桌面图标：' + $gapNote }
         if ($logPath) { $body += [Environment]::NewLine + '日志：' + $logPath }
         $rdlg = New-DialogShell -Title '清理完成' -Symbol ([char]0x2714) -SymbolColor $script:C.Good `
                               -Headline '清理完成' -Body $body
