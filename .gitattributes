@@ -1,0 +1,19 @@
+# Default: let git detect text/binary
+* text=auto
+
+# PowerShell / VBS: CRLF (Windows + cmd.exe friendly)
+*.ps1 text eol=crlf
+*.vbs text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Documentation: LF
+*.md text eol=lf
+
+# Binaries
+*.ico binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.exe binary
+*.zip binary

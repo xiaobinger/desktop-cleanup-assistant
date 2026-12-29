@@ -1,0 +1,37 @@
+# Windows / system
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+desktop.ini
+$RECYCLE.BIN/
+System Volume Information/
+
+# Editor / IDE
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and runtime artifacts
+*.log
+*-清理日志-*.txt
+scan-*.txt
+scan-*.json
+progress-*.txt
+
+# OS junk
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Release / build output
+dist/
+release/
+*.zip
+*.7z
+
+# Local scratch files
+img-args.json
+tmp_*
