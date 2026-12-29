@@ -47,6 +47,23 @@ try {
     exit 1
 }
 
+# 任务栏图标：宿主是控制台程序 powershell.exe，Windows 默认会用 exe 的图标，
+# 给进程设一个显式 AppUserModelID 之后，任务栏按钮才会显示应用自己的 logo。
+# 必须在创建任何窗口之前调用。
+if (-not $SelfTest -and -not $ScanOnly) {
+    try {
+        if (-not ('Win32.AppId' -as [type])) {
+            Add-Type -Namespace 'Win32' -Name 'AppId' -MemberDefinition @'
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+public static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
+'@
+        }
+        [Win32.AppId]::SetCurrentProcessExplicitAppUserModelID('Xiaobinger.DesktopCleanupAssistant') | Out-Null
+    } catch {
+        # 设置失败不影响功能，只是任务栏图标会退回 PowerShell 的图标
+    }
+}
+
 # ============================ 主题 ============================
 $script:C = @{
     Accent  = [System.Drawing.Color]::FromArgb(37, 99, 235)
@@ -241,6 +258,36 @@ function New-UiFont {
     return New-Object System.Drawing.Font('Microsoft YaHei UI', $Size, $Style)
 }
 
+# ============================ 应用图标 ============================
+# 图标取自脚本同目录下的 .ico（按通配符找，便于改名 / 分发）。
+# 注意：安装后 .ico 是隐藏文件，这里必须带 -Force，
+# 否则找不到图标，标题栏和任务栏会退化成 PowerShell 的默认图标。
+$script:LogoIcoPath = $null
+$script:LogoIconCache = @{}
+$script:HeaderIcon = $null
+
+function Resolve-LogoPath {
+    if ($script:LogoIcoPath) { return $script:LogoIcoPath }
+    try {
+        $dir = Split-Path -Parent $script:ScriptPath
+        $f = Get-ChildItem -LiteralPath $dir -Filter '*.ico' -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($f) { $script:LogoIcoPath = $f.FullName }
+    } catch { }
+    return $script:LogoIcoPath
+}
+
+function Get-AppIcon {
+    param([int]$Size = 32)
+    if ($script:LogoIconCache.ContainsKey($Size)) { return $script:LogoIconCache[$Size] }
+    $ico = $null
+    $p = Resolve-LogoPath
+    if ($p) {
+        try { $ico = New-Object System.Drawing.Icon($p, $Size, $Size) } catch { $ico = $null }
+    }
+    $script:LogoIconCache[$Size] = $ico
+    return $ico
+}
+
 function New-FlatButton {
     param(
         [string]$Text,
@@ -297,6 +344,10 @@ function New-DialogShell {
     $f.TopMost        = $true
     $f.Text           = $Title
 
+    # 弹窗标题栏也用应用图标
+    $dlgIcon = Get-AppIcon -Size 32
+    if ($dlgIcon) { $f.Icon = $dlgIcon }
+
     $ic = New-Object System.Windows.Forms.Label
     $ic.Text       = $Symbol
     $ic.Font       = New-Object System.Drawing.Font('Segoe UI Symbol', 30, [System.Drawing.FontStyle]::Bold)
@@ -345,12 +396,15 @@ function Show-CleanupWindow {
     $form.Font             = New-UiFont 9
     $form.AutoScaleMode    = [System.Windows.Forms.AutoScaleMode]::Font
 
-    # 窗口图标：脚本同目录下的 .ico（按通配符找，便于改名/分发）
-    try {
-        $icoDir = Split-Path -Parent $script:ScriptPath
-        $icoFile = Get-ChildItem -LiteralPath $icoDir -Filter '*.ico' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($icoFile) { $form.Icon = New-Object System.Drawing.Icon($icoFile.FullName) }
-    } catch { }
+    # 窗口图标：标题栏 / 任务栏 / Alt-Tab 都用它
+    $form.ShowInTaskbar = $true
+    $winIcon = Get-AppIcon -Size 32
+    if ($winIcon) { $form.Icon = $winIcon }
+
+    # 标题区左侧的大 logo（找不到 .ico 时自动退化成纯文字标题）
+    $script:HeaderIcon = Get-AppIcon -Size 48
+    $logoPad = 0
+    if ($script:HeaderIcon) { $logoPad = 78 }
 
     # ---------- 顶部标题栏 ----------
     $header = New-Object System.Windows.Forms.Panel
@@ -358,10 +412,40 @@ function Show-CleanupWindow {
     $header.Height = 92
     $header.Add_Paint({
         param($s, $e)
-        $r  = New-Object System.Drawing.Rectangle(0, 0, $s.Width, $s.Height)
-        $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush($r, $script:C.Accent, $script:C.Accent2, 0.0)
-        $e.Graphics.FillRectangle($br, $r)
-        $br.Dispose()
+        try {
+            $g = $e.Graphics
+            $r  = New-Object System.Drawing.Rectangle(0, 0, $s.Width, $s.Height)
+            $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush($r, $script:C.Accent, $script:C.Accent2, 0.0)
+            $g.FillRectangle($br, $r)
+            $br.Dispose()
+
+            # 左侧 logo：白色圆角底板 + 应用图标（蓝色渐变上需要白底才有对比度）
+            if ($script:HeaderIcon) {
+                $chip = New-Object System.Drawing.Rectangle(20, 15, 62, 62)
+                $d = 30
+                $gp = New-Object System.Drawing.Drawing2D.GraphicsPath
+                $gp.AddArc($chip.X, $chip.Y, $d, $d, 180, 90)
+                $gp.AddArc($chip.Right - $d, $chip.Y, $d, $d, 270, 90)
+                $gp.AddArc($chip.Right - $d, $chip.Bottom - $d, $d, $d, 0, 90)
+                $gp.AddArc($chip.X, $chip.Bottom - $d, $d, $d, 90, 90)
+                $gp.CloseFigure()
+                # 轻微投影：用变换矩阵偏移，而不是克隆 Graphics（Graphics 没有 Clone 方法）
+                $g.TranslateTransform(0, 2)
+                $shadow = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(48, 0, 0, 0))
+                $g.FillPath($shadow, $gp)
+                $shadow.Dispose()
+                $g.ResetTransform()
+                # 白色底板
+                $white = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+                $g.FillPath($white, $gp)
+                $white.Dispose()
+                $gp.Dispose()
+                # 图标本体
+                $g.DrawIcon($script:HeaderIcon, (New-Object System.Drawing.Rectangle(27, 22, 48, 48)))
+            }
+        } catch {
+            # 绘制异常绝不能冒泡成未处理异常，否则整个应用会被弹窗打断
+        }
     })
     $form.Controls.Add($header)
 
@@ -370,7 +454,7 @@ function Show-CleanupWindow {
     $hTitle.Font       = New-Object System.Drawing.Font('Microsoft YaHei UI', 16, [System.Drawing.FontStyle]::Bold)
     $hTitle.ForeColor  = [System.Drawing.Color]::White
     $hTitle.BackColor  = [System.Drawing.Color]::Transparent
-    $hTitle.Location   = New-Object System.Drawing.Point(24, 12)
+    $hTitle.Location   = New-Object System.Drawing.Point((24 + $logoPad), 12)
     $hTitle.Size       = New-Object System.Drawing.Size(420, 32)
     $header.Controls.Add($hTitle)
 
@@ -379,7 +463,7 @@ function Show-CleanupWindow {
     $hPath.Font       = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
     $hPath.ForeColor  = [System.Drawing.Color]::FromArgb(199, 210, 254)
     $hPath.BackColor  = [System.Drawing.Color]::Transparent
-    $hPath.Location   = New-Object System.Drawing.Point(26, 52)
+    $hPath.Location   = New-Object System.Drawing.Point((26 + $logoPad), 52)
     $hPath.Size       = New-Object System.Drawing.Size(640, 22)
     $header.Controls.Add($hPath)
 

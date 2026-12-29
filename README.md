@@ -30,7 +30,7 @@
 | ♻️ **可还原** | 默认走**回收站**，误删了还能还原；只有你主动勾选「彻底删除」才会永久删除 |
 | 🚀 **不卡死** | 扫描在后台进程中进行，界面全程可响应，随时可取消 |
 | 🪟 **无黑窗** | 用 VBS 以图形方式启动，全程**不会出现黑色控制台窗口** |
-| 🎨 **自带图标** | 桌面上只有一个带图标的快捷方式，脚本本体全部隐藏 |
+| 🎨 **自带图标** | 同一枚 logo 贯穿：桌面快捷方式、窗口标题栏、**任务栏按钮**、**界面左上角标题区**，弹窗标题栏也一致 |
 | 📄 **操作留痕** | 每次清理都会在桌面根目录生成一份日志，记录删除方式与文件清单 |
 
 ### 📸 界面预览
@@ -178,7 +178,7 @@ desktop-cleanup-assistant/
 | ♻️ **Reversible** | Deletion goes to the **Recycle Bin** by default; permanent deletion only happens when you explicitly opt in |
 | 🚀 **Non-blocking** | Scanning runs in a background process — the UI stays responsive and can be cancelled |
 | 🪟 **No console window** | Launched through a VBS stub, so **no black console window ever appears** |
-| 🎨 **Branded icon** | Only a single shortcut is visible on the desktop; the script files themselves are hidden |
+| 🎨 **Branded icon** | One logo everywhere: desktop shortcut, window title bar, **taskbar button**, **the app header**, and dialog title bars |
 | 📄 **Audit log** | Every cleanup writes a log file to the desktop root |
 
 ### 📸 Screenshots
