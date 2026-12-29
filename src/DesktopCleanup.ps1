@@ -133,9 +133,17 @@ $script:DeskGridSource = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class DeskIconGrid {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L; public int T; public int R; public int B; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct LVITEMW {
+        public uint mask; public int iItem; public int iSubItem; public uint state; public uint stateMask;
+        public IntPtr pszText; public int cchTextMax; public int iImage; public IntPtr lParam;
+        public int iIndent; public int iGroupId; public uint cColumns; public IntPtr puColumns; public IntPtr piColFmt; public int iGroup;
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr child, string cls, string title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
@@ -143,9 +151,12 @@ public static class DeskIconGrid {
     [DllImport("kernel32.dll")] static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr addr, IntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr h, IntPtr addr, IntPtr size, uint type);
     [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, out POINT buf, int size, out IntPtr read);
+    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int size, out IntPtr read);
+    [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr h, IntPtr addr, ref LVITEMW buf, int size, out IntPtr written);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
     [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr r, IntPtr rg, uint f);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
 
     static IntPtr FindDesktopListView() {
         IntPtr prog = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);
@@ -188,6 +199,62 @@ public static class DeskIconGrid {
             CloseHandle(hp);
         }
         return res;
+    }
+
+    // 返回每个图标的 "索引\tX\tY\t显示名"；读不到名字时名字为空
+    public static List<string> ReadItems() {
+        var res = new List<string>();
+        IntPtr lv = FindDesktopListView();
+        if (lv == IntPtr.Zero) return res;
+        int pid; GetWindowThreadProcessId(lv, out pid);
+        IntPtr hp = OpenProcess(0x001F0FFF, false, pid);
+        if (hp == IntPtr.Zero) return res;
+        try {
+            int count = (int)SendMessage(lv, 0x1004, IntPtr.Zero, IntPtr.Zero);
+            int itemSize = Marshal.SizeOf(typeof(LVITEMW));
+            IntPtr remoteItem  = VirtualAllocEx(hp, IntPtr.Zero, (IntPtr)itemSize, 0x3000, 0x04);
+            IntPtr remoteText  = VirtualAllocEx(hp, IntPtr.Zero, (IntPtr)1024, 0x3000, 0x04);
+            IntPtr remotePoint = VirtualAllocEx(hp, IntPtr.Zero, (IntPtr)8, 0x3000, 0x04);
+            try {
+                if (remoteItem == IntPtr.Zero || remoteText == IntPtr.Zero || remotePoint == IntPtr.Zero) return res;
+                for (int i = 0; i < count; i++) {
+                    SendMessage(lv, 0x1010, (IntPtr)i, remotePoint);
+                    POINT pt; IntPtr rd;
+                    if (!ReadProcessMemory(hp, remotePoint, out pt, 8, out rd)) continue;
+
+                    LVITEMW it = new LVITEMW();
+                    it.mask = 0x1; it.iItem = i; it.iSubItem = 0;
+                    it.pszText = remoteText; it.cchTextMax = 512;
+                    IntPtr wr;
+                    if (!WriteProcessMemory(hp, remoteItem, ref it, itemSize, out wr)) continue;
+                    SendMessage(lv, 0x1073, (IntPtr)i, remoteItem);   // LVM_GETITEMTEXTW
+                    byte[] buf = new byte[1024];
+                    if (!ReadProcessMemory(hp, remoteText, buf, 1024, out rd)) continue;
+
+                    string name = Encoding.Unicode.GetString(buf);
+                    int z = name.IndexOf('\0');
+                    if (z >= 0) name = name.Substring(0, z);
+                    name = name.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");
+                    res.Add(i + "\t" + pt.X + "\t" + pt.Y + "\t" + name);
+                }
+            } finally {
+                if (remoteItem != IntPtr.Zero) VirtualFreeEx(hp, remoteItem, IntPtr.Zero, 0x8000);
+                if (remoteText != IntPtr.Zero) VirtualFreeEx(hp, remoteText, IntPtr.Zero, 0x8000);
+                if (remotePoint != IntPtr.Zero) VirtualFreeEx(hp, remotePoint, IntPtr.Zero, 0x8000);
+            }
+        } finally {
+            CloseHandle(hp);
+        }
+        return res;
+    }
+
+    // 桌面图标列表的客户区大小，"宽x高"
+    public static string ClientSize() {
+        IntPtr lv = FindDesktopListView();
+        if (lv == IntPtr.Zero) return "0x0";
+        RECT r;
+        if (!GetClientRect(lv, out r)) return "0x0";
+        return (r.R - r.L) + "x" + (r.B - r.T);
     }
 
     public static int Count() {
@@ -598,6 +665,1001 @@ function New-DialogShell {
     return $f
 }
 
+# ============================ 桌面图标整理 ============================
+# 「整理图标」：把桌面图标重新摆放成「按类型归类分区」或「固定图案」。
+# 只移动图标位置，不改动任何文件；应用后可「撤销上次整理」（仅本次运行内有效）。
+$script:IconCatOrder = @('文件夹', '快捷方式', '文档表格', '图片音视频', '压缩包程序', '其他')
+$script:IconCatColor = @{
+    '文件夹'     = [System.Drawing.Color]::FromArgb(217, 119, 6)
+    '快捷方式'   = [System.Drawing.Color]::FromArgb(37, 99, 235)
+    '文档表格'   = [System.Drawing.Color]::FromArgb(22, 163, 74)
+    '图片音视频' = [System.Drawing.Color]::FromArgb(147, 51, 234)
+    '压缩包程序' = [System.Drawing.Color]::FromArgb(220, 38, 38)
+    '其他'       = [System.Drawing.Color]::FromArgb(100, 116, 139)
+}
+$script:IconPatternList = @(
+    @{ Key = 'grid';     Name = '网格';   Desc = '按列从上到下排满，再排下一列，整齐紧凑' },
+    @{ Key = 'ring';     Name = '环形';   Desc = '一圈套一圈的同心圆，从外向内绕排' },
+    @{ Key = 'heart';    Name = '心形';   Desc = '把图标摆成一颗心，适合图标不太多的时候' },
+    @{ Key = 'star';     Name = '星形';   Desc = '把图标摆成一颗五角星' },
+    @{ Key = 'diamond';  Name = '菱形';   Desc = '上下左右对称展开的菱形' },
+    @{ Key = 'diagonal'; Name = '对角线'; Desc = '沿左上到右下的对角线均匀铺开' },
+    @{ Key = 'columns';  Name = '分栏';   Desc = '把图标均分成几竖栏，每栏从上到下铺满' }
+)
+$script:LastIconArrangeUndo = $null
+$script:ArrangeDialogState = $null
+
+function ConvertTo-RoundInt {
+    param([double]$Value)
+    return [int][Math]::Floor($Value + 0.5)
+}
+
+function Get-IconCategoryName {
+    param([string]$Ext, [bool]$IsFolder)
+    if ($IsFolder) { return '文件夹' }
+    $e = ''
+    if ($Ext) { $e = $Ext.ToLowerInvariant() }
+    if ($script:ShortcutExt -contains $e) { return '快捷方式' }
+    if ($script:DocExt -contains $e)      { return '文档表格' }
+    if ($script:MediaExt -contains $e)    { return '图片音视频' }
+    if ($script:ArchiveExt -contains $e)  { return '压缩包程序' }
+    return '其他'
+}
+
+# 读桌面图标：位置、名称、分类，并算出网格（原点、步长、列数、行数）
+function Get-DesktopIconGeo {
+    $res = @{
+        Ok = $false; Message = ''; Items = @()
+        Ox = 0; Oy = 0; StepX = 76; StepY = 100
+        Cols = 0; Rows = 0; ClientW = 0; ClientH = 0
+    }
+    if (-not (Initialize-DeskIconGrid)) { $res.Message = '无法加载桌面图标接口'; return $res }
+    $raw = [DeskIconGrid]::ReadItems()
+    if ($null -eq $raw -or $raw.Count -eq 0) { $res.Message = '找不到桌面图标列表'; return $res }
+
+    $cw = 0; $ch = 0
+    try {
+        $sz = [DeskIconGrid]::ClientSize() -split 'x'
+        if ($sz.Count -ge 2) { $cw = [int]$sz[0]; $ch = [int]$sz[1] }
+    } catch { }
+    if ($cw -le 0 -or $ch -le 0) {
+        try {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $cw = $b.Width; $ch = $b.Height
+        } catch { }
+    }
+    if ($cw -le 0 -or $ch -le 0) { $res.Message = '找不到桌面图标列表'; return $res }
+    $res.ClientW = $cw; $res.ClientH = $ch
+
+    # 桌面图标名称对已知类型会隐藏扩展名，所以要按「显示名 ↔ 文件系统条目」匹配
+    $exact = @{}; $base = @{}
+    $dirs = New-Object System.Collections.Generic.List[string]
+    try { $dirs.Add((Get-DesktopRoot)) } catch { }
+    try {
+        $cd = [Environment]::GetFolderPath('CommonDesktopDirectory')
+        if ($cd -and -not $dirs.Contains($cd)) { $dirs.Add($cd) }
+    } catch { }
+    foreach ($d in $dirs) {
+        if (-not $d) { continue }
+        $entries = @()
+        try { $entries = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Sort-Object Name) } catch { $entries = @() }
+        foreach ($e in $entries) {
+            if ($null -eq $e) { continue }
+            $attr = [int]$e.Attributes
+            if (($attr -band 2) -ne 0 -or ($attr -band 4) -ne 0) { continue }   # Hidden / System
+            $k = $e.Name.ToLowerInvariant()
+            if (-not $exact.ContainsKey($k)) { $exact[$k] = $e }
+            if (-not $e.PSIsContainer) {
+                $b = [IO.Path]::GetFileNameWithoutExtension($e.Name).ToLowerInvariant()
+                if ($b -and -not $base.ContainsKey($b)) { $base[$b] = $e }
+            }
+        }
+    }
+
+    $items = New-Object System.Collections.Generic.List[object]
+    $xs = New-Object System.Collections.Generic.List[int]
+    $ys = New-Object System.Collections.Generic.List[int]
+    foreach ($line in $raw) {
+        if (-not $line) { continue }
+        $p = $line -split "`t", 4
+        if ($p.Count -lt 3) { continue }
+        $idx = 0; $ix = 0; $iy = 0
+        if (-not [int]::TryParse($p[0], [ref]$idx)) { continue }
+        if (-not [int]::TryParse($p[1], [ref]$ix)) { continue }
+        if (-not [int]::TryParse($p[2], [ref]$iy)) { continue }
+        $nm = ''
+        if ($p.Count -ge 4) { $nm = [string]$p[3] }
+        $entry = $null
+        $lk = $nm.ToLowerInvariant()
+        if ($exact.ContainsKey($lk)) { $entry = $exact[$lk] }
+        elseif ($base.ContainsKey($lk)) { $entry = $base[$lk] }
+        $isFolder = $false
+        $ext = ''
+        $path = ''
+        if ($entry) {
+            $isFolder = [bool]$entry.PSIsContainer
+            $ext = [IO.Path]::GetExtension($entry.Name)
+            try { $path = [string]$entry.FullName } catch { $path = '' }
+        } else {
+            $ext = [IO.Path]::GetExtension($nm)
+        }
+        $cat = Get-IconCategoryName -Ext $ext -IsFolder $isFolder
+        $items.Add([pscustomobject]@{ Idx = $idx; X = $ix; Y = $iy; Name = $nm; Category = $cat; Path = $path })
+        $xs.Add($ix); $ys.Add($iy)
+    }
+    if ($items.Count -eq 0) { $res.Message = '找不到桌面图标列表'; return $res }
+
+    $ox = [int](($xs | Measure-Object -Minimum).Minimum)
+    $oy = [int](($ys | Measure-Object -Minimum).Minimum)
+    $sx = Get-GridStep @($xs.ToArray())
+    $sy = Get-GridStep @($ys.ToArray())
+    if ($sx -le 0) { $sx = 76 }
+    if ($sy -le 0) { $sy = 100 }
+
+    $cols = [int][Math]::Floor(($cw - $ox) / $sx)
+    $rows = [int][Math]::Floor(($ch - $oy) / $sy)
+    if ($cols -lt 1) { $cols = 1 }
+    if ($rows -lt 1) { $rows = 1 }
+    $maxC = 0; $maxR = 0
+    foreach ($it in $items) {
+        $c = [int][Math]::Round(($it.X - $ox) / $sx); if ($c -lt 0) { $c = 0 }
+        $rr = [int][Math]::Round(($it.Y - $oy) / $sy); if ($rr -lt 0) { $rr = 0 }
+        if ($c -gt $maxC) { $maxC = $c }
+        if ($rr -gt $maxR) { $maxR = $rr }
+    }
+    if ($maxC + 1 -gt $cols) { $cols = $maxC + 1 }
+    if ($maxR + 1 -gt $rows) { $rows = $maxR + 1 }
+
+    # 保持用户原有图标顺序：列优先（先左后右、同列自上而下）
+    $ordered = @($items | Sort-Object `
+        @{ Expression = { [int][Math]::Round(($_.X - $ox) / $sx) } }, `
+        @{ Expression = { $_.Y } }, `
+        @{ Expression = { $_.X } }, `
+        @{ Expression = { $_.Idx } })
+
+    $res.Items = $ordered
+    $res.Ox = $ox; $res.Oy = $oy; $res.StepX = $sx; $res.StepY = $sy
+    $res.Cols = $cols; $res.Rows = $rows
+    $res.Ok = $true
+    return $res
+}
+
+# 按类型归类分区：每类一块（类内列优先），类与类之间空一列
+function New-GroupArrangePlan {
+    param($Geo)
+    if ($null -eq $Geo -or -not $Geo.Ok) {
+        return @{ Ok = $false; Message = $(if ($Geo -and $Geo.Message) { $Geo.Message } else { '读不到桌面图标' }); Moves = @(); Info = ''; Legend = @() }
+    }
+    $items = @($Geo.Items)
+    $n = $items.Count
+    if ($n -lt 1) { return @{ Ok = $false; Message = '桌面上没有图标'; Moves = @(); Info = ''; Legend = @() } }
+    $cols = [int]$Geo.Cols; $rows = [int]$Geo.Rows
+
+    $groups = @{}
+    foreach ($cat in $script:IconCatOrder) { $groups[$cat] = New-Object System.Collections.Generic.List[object] }
+    foreach ($it in $items) {
+        $c = $it.Category
+        if (-not $groups.ContainsKey($c)) { $c = '其他' }
+        $groups[$c].Add($it)
+    }
+    $nonEmpty = @()
+    foreach ($cat in $script:IconCatOrder) {
+        if ($groups[$cat].Count -gt 0) { $nonEmpty += $cat }
+    }
+    $k = $nonEmpty.Count
+
+    # 块高优先取最大（类越矮越宽也越好看）：穷举找到放得下的最大块高；类间优先空 1 列
+    $bestH = 0; $bestGap = 1; $bestTotal = 0
+    foreach ($gapTry in @(1, 0)) {
+        for ($h = $rows; $h -ge 1; $h--) {
+            $blocks = 0
+            foreach ($cat in $nonEmpty) { $blocks += [int][Math]::Ceiling($groups[$cat].Count / $h) }
+            $total = $blocks + $gapTry * ($k - 1)
+            if ($total -le $cols) { $bestH = $h; $bestGap = $gapTry; $bestTotal = $total; break }
+        }
+        if ($bestH -gt 0) { break }
+    }
+    if ($bestH -le 0) {
+        $msg = ('图标太多，按类型归类分区放不下（当前约可放 {0} 个）' -f ($cols * $rows))
+        return @{ Ok = $false; Message = $msg; Moves = @(); Info = ''; Legend = @() }
+    }
+
+    $moves = New-Object System.Collections.Generic.List[object]
+    $legend = New-Object System.Collections.Generic.List[object]
+    $col = 0
+    foreach ($cat in $nonEmpty) {
+        $list = $groups[$cat]
+        $cnt = $list.Count
+        $color = $script:IconCatColor[$cat]
+        $legend.Add([pscustomobject]@{ Name = $cat; Count = $cnt; Color = $color })
+        $usedBlocks = [int][Math]::Ceiling($cnt / $bestH)
+        for ($j = 0; $j -lt $cnt; $j++) {
+            $b = [int][Math]::Floor($j / $bestH)
+            $rr = $j % $bestH
+            $cc = $col + $b
+            $it = $list[$j]
+            $tx = [int]$Geo.Ox + $cc * [int]$Geo.StepX
+            $ty = [int]$Geo.Oy + $rr * [int]$Geo.StepY
+            $moves.Add([pscustomobject]@{
+                Idx = $it.Idx; FromX = $it.X; FromY = $it.Y; ToX = $tx; ToY = $ty
+                Name = $it.Name; Category = $cat; Color = $color
+            })
+        }
+        $col += $usedBlocks + $bestGap
+    }
+    if ($k -gt 1) {
+        $info = ('共 {0} 个图标，分 {1} 类；每列最多 {2} 个，类与类之间{3}。' -f $n, $k, $bestH, $(if ($bestGap -gt 0) { '空一列' } else { '不空列' }))
+    } else {
+        $info = ('共 {0} 个图标，只有 1 类；每列最多 {1} 个。' -f $n, $bestH)
+    }
+    return @{ Ok = $true; Message = ''; Moves = $moves.ToArray(); Info = $info; Legend = $legend.ToArray() }
+}
+
+function Get-HeartPolygon {
+    $pts = New-Object System.Collections.Generic.List[object]
+    $steps = 120
+    for ($i = 0; $i -lt $steps; $i++) {
+        $t = 2 * [Math]::PI * $i / $steps
+        $x = 16 * [Math]::Pow([Math]::Sin($t), 3)
+        $y = 13 * [Math]::Cos($t) - 5 * [Math]::Cos(2 * $t) - 2 * [Math]::Cos(3 * $t) - [Math]::Cos(4 * $t)
+        $pts.Add([pscustomobject]@{ X = $x / 16.0; Y = -($y + 2.5) / 14.5 })
+    }
+    return $pts.ToArray()
+}
+
+function Get-StarPolygon {
+    param([double]$Inner = 0.44)
+    $pts = New-Object System.Collections.Generic.List[object]
+    for ($k = 0; $k -lt 10; $k++) {
+        $ang = (-90.0 + $k * 36.0) * [Math]::PI / 180.0
+        if ($k % 2 -eq 0) { $rad = 1.0 } else { $rad = $Inner }
+        $pts.Add([pscustomobject]@{ X = [Math]::Cos($ang) * $rad; Y = [Math]::Sin($ang) * $rad })
+    }
+    return $pts.ToArray()
+}
+
+function Test-PointInPolygon {
+    param([double]$X, [double]$Y, $Poly)
+    $inside = $false
+    $n = $Poly.Count
+    $j = $n - 1
+    for ($i = 0; $i -lt $n; $i++) {
+        $xi = [double]$Poly[$i].X; $yi = [double]$Poly[$i].Y
+        $xj = [double]$Poly[$j].X; $yj = [double]$Poly[$j].Y
+        if ((($yi -gt $Y) -ne ($yj -gt $Y)) -and ($X -lt ($xj - $xi) * ($Y - $yi) / ($yj - $yi) + $xi)) {
+            $inside = -not $inside
+        }
+        $j = $i
+    }
+    return $inside
+}
+
+function Get-DistToPolygon {
+    param([double]$X, [double]$Y, $Poly)
+    $best = [double]::MaxValue
+    $n = $Poly.Count
+    $j = $n - 1
+    for ($i = 0; $i -lt $n; $i++) {
+        $ax = [double]$Poly[$j].X; $ay = [double]$Poly[$j].Y
+        $bx = [double]$Poly[$i].X; $by = [double]$Poly[$i].Y
+        $dx = $bx - $ax; $dy = $by - $ay
+        $len2 = $dx * $dx + $dy * $dy
+        $t = 0.0
+        if ($len2 -gt 0) { $t = (($X - $ax) * $dx + ($Y - $ay) * $dy) / $len2 }
+        if ($t -lt 0) { $t = 0.0 } elseif ($t -gt 1) { $t = 1.0 }
+        $px = $ax + $t * $dx; $py = $ay + $t * $dy
+        $d = [Math]::Sqrt(($X - $px) * ($X - $px) + ($Y - $py) * ($Y - $py))
+        if ($d -lt $best) { $best = $d }
+        $j = $i
+    }
+    return $best
+}
+
+# 计算某个图案的 N 个目标格子（按图标摆放顺序返回）
+function Get-PatternCells {
+    param([string]$Pattern, $Geo, [int]$IconCount)
+    $res = @{ Ok = $false; Message = ''; Cells = @() }
+    if ($null -eq $Geo -or -not $Geo.Ok) { $res.Message = '读不到桌面图标'; return $res }
+    $colCount = [int]$Geo.Cols; $rowCount = [int]$Geo.Rows
+    if ($colCount -lt 1 -or $rowCount -lt 1) { $res.Message = '桌面图标网格异常'; return $res }
+    if ($IconCount -lt 1) { $res.Message = '桌面上没有图标'; return $res }
+    $cap = $colCount * $rowCount
+    if ($IconCount -gt $cap) {
+        $res.Message = ('图标太多，这个图案最多放得下 {0} 个' -f $cap)
+        return $res
+    }
+
+    if ($Pattern -eq 'grid') {
+        $useRows = [Math]::Min($rowCount, $IconCount)
+        if ($useRows -lt 1) { $useRows = 1 }
+        $cells = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $IconCount; $i++) {
+            $cells.Add([pscustomobject]@{ C = [int][Math]::Floor($i / $useRows); R = ($i % $useRows) })
+        }
+        $res.Cells = $cells.ToArray(); $res.Ok = $true
+        return $res
+    }
+
+    if ($Pattern -eq 'columns') {
+        $k = [int][Math]::Ceiling($IconCount / [double]$rowCount)
+        if ($k -gt $colCount) { $k = $colCount }
+        if ($k -lt 1) { $k = 1 }
+        $colPos = @()
+        if ($k -eq 1) {
+            $colPos = @([int][Math]::Floor(($colCount - 1) / 2))
+        } else {
+            for ($j = 0; $j -lt $k; $j++) {
+                $pos = ConvertTo-RoundInt ($j * ($colCount - 1) / ($k - 1))
+                if ($pos -lt 0) { $pos = 0 }
+                if ($pos -ge $colCount) { $pos = $colCount - 1 }
+                $colPos += $pos
+            }
+            for ($j = 1; $j -lt $k; $j++) {
+                if ($colPos[$j] -le $colPos[$j - 1]) { $colPos[$j] = $colPos[$j - 1] + 1 }
+            }
+            for ($j = $k - 2; $j -ge 0; $j--) {
+                if ($colPos[$j] -ge $colPos[$j + 1]) { $colPos[$j] = $colPos[$j + 1] - 1 }
+                if ($colPos[$j] -lt 0) { $colPos[$j] = 0 }
+            }
+        }
+        $base = [int][Math]::Floor($IconCount / $k)
+        $rem = $IconCount % $k
+        $cells = New-Object System.Collections.Generic.List[object]
+        for ($j = 0; $j -lt $k; $j++) {
+            $cnt = $base
+            if ($j -lt $rem) { $cnt++ }
+            $cc = [int]$colPos[$j]
+            for ($i = 0; $i -lt $cnt; $i++) {
+                # 每栏从上往下铺满
+                $cells.Add([pscustomobject]@{ C = $cc; R = $i })
+            }
+        }
+        $res.Cells = $cells.ToArray(); $res.Ok = $true
+        return $res
+    }
+
+    if ($Pattern -eq 'diagonal') {
+        # 满屏斜向平行条纹（左上到右下方向）：条纹间距让条纹上的格子数接近图标数
+        $total = $colCount * $rowCount
+        $step = ConvertTo-RoundInt ($total / [double]$IconCount)
+        if ($step -lt 1) { $step = 1 }
+        $all = New-Object System.Collections.Generic.List[object]
+        for ($rr = 0; $rr -lt $rowCount; $rr++) {
+            for ($cc = 0; $cc -lt $colCount; $cc++) {
+                $d = $cc - $rr
+                $mres = $d % $step
+                if ($mres -lt 0) { $mres += $step }
+                $prio = [Math]::Min($mres, $step - $mres)
+                $all.Add([pscustomobject]@{ C = $cc; R = $rr; Prio = $prio })
+            }
+        }
+        $chosen = New-Object System.Collections.Generic.List[object]
+        $onLine = @($all | Where-Object { $_.Prio -eq 0 } | Sort-Object @{ Expression = { $_.R } }, @{ Expression = { $_.C } })
+        if ($onLine.Count -ge $IconCount) {
+            # 条纹格子多了：按行优先顺序均匀采样
+            $m = $onLine.Count
+            for ($i = 0; $i -lt $IconCount; $i++) {
+                $pos = [int][Math]::Floor(($i + 0.5) * $m / $IconCount)
+                if ($pos -ge $m) { $pos = $m - 1 }
+                $chosen.Add($onLine[$pos])
+            }
+        } else {
+            foreach ($x in $onLine) { $chosen.Add($x) }
+            # 不够的：从紧邻条纹的格子开始，按行均匀分散补满
+            $need = $IconCount - $chosen.Count
+            $rest = @($all | Where-Object { $_.Prio -gt 0 } | Sort-Object @{ Expression = { $_.Prio } }, @{ Expression = { $_.R } }, @{ Expression = { $_.C } })
+            if ($need -gt 0) {
+                $near = @()
+                foreach ($x in $rest) {
+                    if ($x.Prio -eq 1) { $near += $x } else { break }
+                }
+                if ($near.Count -ge $need) {
+                    for ($i = 0; $i -lt $need; $i++) {
+                        $pos = [int][Math]::Floor(($i + 0.5) * $near.Count / $need)
+                        if ($pos -ge $near.Count) { $pos = $near.Count - 1 }
+                        $chosen.Add($near[$pos])
+                    }
+                } else {
+                    foreach ($x in $rest) {
+                        if ($need -le 0) { break }
+                        $chosen.Add($x)
+                        $need--
+                    }
+                }
+            }
+        }
+        $cells = @($chosen | Sort-Object @{ Expression = { $_.R } }, @{ Expression = { $_.C } })
+        $res.Cells = $cells; $res.Ok = $true
+        return $res
+    }
+
+    if ($Pattern -eq 'ring') {
+        # 像素坐标里画真正的圆：圆心在网格中心，从外环向内、每环顺时针排
+        $sx = [double]$Geo.StepX; $sy = [double]$Geo.StepY
+        $gridW = $colCount * $sx; $gridH = $rowCount * $sy
+        $cx = [double]$Geo.Ox + $gridW / 2.0
+        $cy = [double]$Geo.Oy + $gridH / 2.0
+        $rMax = [Math]::Min($gridW / 2.0, $gridH / 2.0)
+        $minStep = [Math]::Min($sx, $sy)
+        $tol = 0.52 * $minStep
+        $ringStep = 0.82 * $minStep
+
+        $all = New-Object System.Collections.Generic.List[object]
+        for ($rr = 0; $rr -lt $rowCount; $rr++) {
+            for ($cc = 0; $cc -lt $colCount; $cc++) {
+                $px = [double]$Geo.Ox + $cc * $sx + $sx / 2.0
+                $py = [double]$Geo.Oy + $rr * $sy + $sy / 2.0
+                $dx = $px - $cx; $dy = $py - $cy
+                $d = [Math]::Sqrt($dx * $dx + $dy * $dy)
+                $ang = [Math]::Atan2($dx, -$dy)   # 0 在正上方，顺时针递增
+                if ($ang -lt 0) { $ang += 2 * [Math]::PI }
+                $all.Add([pscustomobject]@{ C = $cc; R = $rr; D = $d; Ang = $ang; Used = $false })
+            }
+        }
+        $picked = New-Object System.Collections.Generic.List[object]
+        $rad = $rMax
+        while ($rad -ge -$tol -and $picked.Count -lt $IconCount) {
+            $band = @($all | Where-Object { (-not $_.Used) -and ([Math]::Abs($_.D - $rad) -le $tol) } | Sort-Object Ang)
+            foreach ($b in $band) {
+                if ($picked.Count -ge $IconCount) { break }
+                $b.Used = $true
+                $picked.Add($b)
+            }
+            $rad -= $ringStep
+        }
+        if ($picked.Count -lt $IconCount) {
+            $rest = @($all | Where-Object { -not $_.Used } | Sort-Object @{ Expression = { $_.D } }, @{ Expression = { $_.Ang } })
+            foreach ($b in $rest) {
+                if ($picked.Count -ge $IconCount) { break }
+                $b.Used = $true
+                $picked.Add($b)
+            }
+        }
+        $cells = New-Object System.Collections.Generic.List[object]
+        foreach ($b in $picked) { $cells.Add([pscustomobject]@{ C = $b.C; R = $b.R }) }
+        $res.Cells = $cells.ToArray(); $res.Ok = $true
+        return $res
+    }
+
+    if ($Pattern -eq 'diamond' -or $Pattern -eq 'star' -or $Pattern -eq 'heart') {
+        $poly = $null
+        if ($Pattern -eq 'star') { $poly = Get-StarPolygon -Inner 0.44 }
+        elseif ($Pattern -eq 'heart') { $poly = Get-HeartPolygon }
+
+        # 统计某个缩放比例下落在图案里的格子数
+        $countAt = {
+            param([double]$scale)
+            $cnt = 0
+            for ($ir = 0; $ir -lt $rowCount; $ir++) {
+                $ny0 = (2.0 * $ir + 1.0) / $rowCount - 1.0
+                $ny = $ny0 / $scale
+                for ($ic = 0; $ic -lt $colCount; $ic++) {
+                    $nx0 = (2.0 * $ic + 1.0) / $colCount - 1.0
+                    $nx = $nx0 / $scale
+                    if ($Pattern -eq 'diamond') {
+                        if (([Math]::Abs($nx0) + [Math]::Abs($ny0)) -le ($scale + 0.000001)) { $cnt++ }
+                    } elseif (Test-PointInPolygon -X $nx -Y $ny -Poly $poly) { $cnt++ }
+                }
+            }
+            return $cnt
+        }
+
+        # 图案铺满时格子比图标多：等比缩小图案，直到图案内的格子不超过图标数
+        $bestS = 1.0
+        $cFull = [int](& $countAt 1.0)
+        if ($cFull -gt $IconCount) {
+            $lo = 0.05; $hi = 1.0
+            $cLo = [int](& $countAt $lo)
+            if ($cLo -le $IconCount) {
+                for ($iter = 0; $iter -lt 10; $iter++) {
+                    $mid = ($lo + $hi) / 2.0
+                    $cm = [int](& $countAt $mid)
+                    if ($cm -le $IconCount) { $lo = $mid } else { $hi = $mid }
+                }
+                $bestS = $lo
+            } else {
+                $bestS = 0.0
+            }
+        }
+
+        $inside = New-Object System.Collections.Generic.List[object]
+        if ($bestS -le 0.0) {
+            # 图标极少：直接取最靠近中心的 N 个格子
+            $allNear = New-Object System.Collections.Generic.List[object]
+            for ($rr = 0; $rr -lt $rowCount; $rr++) {
+                $ny = (2.0 * $rr + 1.0) / $rowCount - 1.0
+                for ($cc = 0; $cc -lt $colCount; $cc++) {
+                    $nx = (2.0 * $cc + 1.0) / $colCount - 1.0
+                    $allNear.Add([pscustomobject]@{ C = $cc; R = $rr; D = ($nx * $nx + $ny * $ny) })
+                }
+            }
+            $sortedNear = @($allNear | Sort-Object @{ Expression = { $_.D } }, @{ Expression = { $_.R } }, @{ Expression = { $_.C } })
+            for ($i = 0; $i -lt $IconCount -and $i -lt $sortedNear.Count; $i++) {
+                $inside.Add([pscustomobject]@{ C = $sortedNear[$i].C; R = $sortedNear[$i].R })
+            }
+        } else {
+            $outside = New-Object System.Collections.Generic.List[object]
+            for ($rr = 0; $rr -lt $rowCount; $rr++) {
+                $ny0 = (2.0 * $rr + 1.0) / $rowCount - 1.0
+                $ny = $ny0 / $bestS
+                for ($cc = 0; $cc -lt $colCount; $cc++) {
+                    $nx0 = (2.0 * $cc + 1.0) / $colCount - 1.0
+                    $nx = $nx0 / $bestS
+                    $hit = $false
+                    $dist = 0.0
+                    if ($Pattern -eq 'diamond') {
+                        $score = [Math]::Abs($nx0) + [Math]::Abs($ny0)
+                        $hit = ($score -le ($bestS + 0.000001))
+                        $dist = $score - $bestS
+                    } else {
+                        $hit = Test-PointInPolygon -X $nx -Y $ny -Poly $poly
+                        if (-not $hit) { $dist = (Get-DistToPolygon -X $nx -Y $ny -Poly $poly) * $bestS }
+                    }
+                    if ($hit) {
+                        $inside.Add([pscustomobject]@{ C = $cc; R = $rr })
+                    } else {
+                        $ang = [Math]::Atan2($ny0, $nx0)
+                        $outside.Add([pscustomobject]@{ C = $cc; R = $rr; Dist = $dist; Ang = $ang })
+                    }
+                }
+            }
+            # 还差几个图标：把最贴近轮廓的外围格子补进来（内部保持实心，不挖洞）；
+            # 同一距离档里按绕中心的角度等距挑，避免总往上方或一侧堆
+            $need = $IconCount - $inside.Count
+            if ($need -gt 0) {
+                $outSorted = @($outside | Sort-Object @{ Expression = { $_.Dist } })
+                if ($need -gt $outSorted.Count) { $need = $outSorted.Count }
+                $thresh = [double]$outSorted[$need - 1].Dist
+                $deepList = New-Object System.Collections.Generic.List[object]
+                $tierList = New-Object System.Collections.Generic.List[object]
+                foreach ($x in $outside) {
+                    if ($x.Dist -lt ($thresh - 1e-6)) { $deepList.Add($x) }
+                    elseif ([Math]::Abs($x.Dist - $thresh) -le 1e-6) { $tierList.Add($x) }
+                }
+                foreach ($x in $deepList) {
+                    $inside.Add([pscustomobject]@{ C = $x.C; R = $x.R })
+                }
+                $k2 = $need - $deepList.Count
+                if ($k2 -gt 0) {
+                    $tierAng = @($tierList | Sort-Object @{ Expression = { $_.Ang } }, @{ Expression = { $_.R } }, @{ Expression = { $_.C } })
+                    $m = $tierAng.Count
+                    for ($j = 0; $j -lt $k2 -and $j -lt $m; $j++) {
+                        $pos = [int][Math]::Floor(($j + 0.5) * $m / $k2)
+                        if ($pos -ge $m) { $pos = $m - 1 }
+                        $inside.Add([pscustomobject]@{ C = $tierAng[$pos].C; R = $tierAng[$pos].R })
+                    }
+                }
+            }
+        }
+        if ($inside.Count -lt $IconCount) { $res.Message = '这个图案在当前桌面上放不下图标'; return $res }
+        $cells = @($inside | Sort-Object @{ Expression = { $_.R } }, @{ Expression = { $_.C } })
+        $res.Cells = $cells; $res.Ok = $true
+        return $res
+    }
+
+    $res.Message = '未知的图案'
+    return $res
+}
+
+function New-PatternArrangePlan {
+    param($Geo, [string]$Pattern)
+    $failInfo = @{ Ok = $false; Message = ''; Moves = @(); Info = ''; Legend = @() }
+    if ($null -eq $Geo -or -not $Geo.Ok) { $failInfo.Message = '读不到桌面图标'; return $failInfo }
+    $items = @($Geo.Items)
+    $n = $items.Count
+    if ($n -lt 1) { $failInfo.Message = '桌面上没有图标'; return $failInfo }
+    $cres = Get-PatternCells -Pattern $Pattern -Geo $Geo -IconCount $n
+    if (-not $cres.Ok) { $failInfo.Message = $cres.Message; return $failInfo }
+    $cells = @($cres.Cells)
+    if ($cells.Count -lt $n) { $failInfo.Message = '这个图案放不下当前所有图标'; return $failInfo }
+
+    $moves = New-Object System.Collections.Generic.List[object]
+    $accent = $script:C.Accent
+    for ($i = 0; $i -lt $n; $i++) {
+        $it = $items[$i]
+        $cell = $cells[$i]
+        $tx = [int]$Geo.Ox + [int]$cell.C * [int]$Geo.StepX
+        $ty = [int]$Geo.Oy + [int]$cell.R * [int]$Geo.StepY
+        $moves.Add([pscustomobject]@{
+            Idx = $it.Idx; FromX = $it.X; FromY = $it.Y; ToX = $tx; ToY = $ty
+            Name = $it.Name; Category = $it.Category; Color = $accent
+        })
+    }
+    $pname = $Pattern
+    $pdesc = ''
+    foreach ($pdef in $script:IconPatternList) {
+        if ($pdef.Key -eq $Pattern) { $pname = $pdef.Name; $pdesc = $pdef.Desc }
+    }
+    $info = ('共 {0} 个图标，摆成「{1}」图案。' -f $n, $pname)
+    return @{ Ok = $true; Message = ''; Moves = $moves.ToArray(); Info = $info; Desc = $pdesc; Legend = @() }
+}
+
+# 把图标摆到目标位置：目标格可能被还没挪走的图标占着，所以要重读校验、多轮重试
+function Invoke-DeskIconMoves {
+    param($Moves)
+    $result = @{ Ok = $false; Moved = 0; Left = 0; Message = '' }
+    if ($null -eq $Moves) { $result.Ok = $true; return $result }
+    $plan = $Moves
+    if (-not ($plan -is [array])) {
+        $tmp = New-Object System.Collections.Generic.List[object]
+        foreach ($x in $plan) { $tmp.Add($x) }
+        $plan = $tmp.ToArray()
+    }
+    if ($plan.Count -eq 0) { $result.Ok = $true; return $result }
+    if (-not (Initialize-DeskIconGrid)) { $result.Message = '无法加载桌面图标接口'; return $result }
+    $result.Moved = @($plan | Where-Object { $_.FromX -ne $_.ToX -or $_.FromY -ne $_.ToY }).Count
+
+    $left = 0
+    for ($round = 0; $round -lt 8; $round++) {
+        $cur = @{}
+        foreach ($line in [DeskIconGrid]::ReadPositions()) {
+            $p = $line -split "`t"
+            if ($p.Count -ge 3) { $cur[[int]$p[0]] = [pscustomobject]@{ X = [int]$p[1]; Y = [int]$p[2] } }
+        }
+        if ($cur.Count -eq 0) { $result.Message = '找不到桌面图标列表'; return $result }
+        $pending = 0
+        foreach ($m in $plan) {
+            $now = $cur[$m.Idx]
+            if ($null -eq $now) { continue }
+            if ($now.X -ne $m.ToX -or $now.Y -ne $m.ToY) {
+                [DeskIconGrid]::SetPosition($m.Idx, $m.ToX, $m.ToY)
+                $pending++
+            }
+        }
+        if ($pending -eq 0) { $left = 0; break }
+        Start-Sleep -Milliseconds 320
+        [DeskIconGrid]::Redraw()
+        Start-Sleep -Milliseconds 220
+        $left = $pending
+    }
+    if ($left -gt 0) {
+        $final = @{}
+        foreach ($line in [DeskIconGrid]::ReadPositions()) {
+            $p = $line -split "`t"
+            if ($p.Count -ge 3) { $final[[int]$p[0]] = [pscustomobject]@{ X = [int]$p[1]; Y = [int]$p[2] } }
+        }
+        $left = 0
+        foreach ($m in $plan) {
+            $now = $final[$m.Idx]
+            if ($null -ne $now -and ($now.X -ne $m.ToX -or $now.Y -ne $m.ToY)) { $left++ }
+        }
+    }
+    $result.Left = $left
+    $result.Ok = ($left -eq 0)
+    if ($left -gt 0) { $result.Message = ('{0} 个图标未能到位' -f $left) }
+    return $result
+}
+
+# 整理桌面图标弹窗：选模式 → 预览 → 应用 / 撤销上次整理
+function Show-ArrangeDialog {
+    param($Owner)
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = '整理桌面图标'
+    $dlg.ClientSize      = New-Object System.Drawing.Size(660, 592)
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.StartPosition   = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.BackColor       = $script:C.Card
+    $dlg.Font            = New-UiFont 9
+    $dlg.TopMost         = $true
+    $dlgIcon = Get-AppIcon -Size 32
+    if ($dlgIcon) { $dlg.Icon = $dlgIcon }
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text      = '整理桌面图标'
+    $title.Font      = New-UiFont 13 ([System.Drawing.FontStyle]::Bold)
+    $title.ForeColor = $script:C.Text
+    $title.Location  = New-Object System.Drawing.Point(24, 16)
+    $title.Size      = New-Object System.Drawing.Size(420, 30)
+    $dlg.Controls.Add($title)
+
+    $sub = New-Object System.Windows.Forms.Label
+    $sub.Text      = '只移动桌面图标的位置，不改动任何文件，也不会增删图标。'
+    $sub.Font      = New-UiFont 9
+    $sub.ForeColor = $script:C.Sub
+    $sub.Location  = New-Object System.Drawing.Point(24, 48)
+    $sub.Size      = New-Object System.Drawing.Size(612, 22)
+    $dlg.Controls.Add($sub)
+
+    $rbGroup = New-Object System.Windows.Forms.RadioButton
+    $rbGroup.Text      = '按类型归类分区'
+    $rbGroup.AutoSize  = $true
+    $rbGroup.Location  = New-Object System.Drawing.Point(24, 86)
+    $rbGroup.ForeColor = $script:C.Text
+    $rbGroup.Checked   = $true
+    $dlg.Controls.Add($rbGroup)
+
+    $rbPattern = New-Object System.Windows.Forms.RadioButton
+    $rbPattern.Text      = '按图案排列'
+    $rbPattern.AutoSize  = $true
+    $rbPattern.Location  = New-Object System.Drawing.Point(210, 86)
+    $rbPattern.ForeColor = $script:C.Text
+    $dlg.Controls.Add($rbPattern)
+
+    $cbPattern = New-Object System.Windows.Forms.ComboBox
+    $cbPattern.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cbPattern.Location      = New-Object System.Drawing.Point(318, 83)
+    $cbPattern.Size          = New-Object System.Drawing.Size(150, 24)
+    $cbPattern.Font          = New-UiFont 9
+    $cbPattern.Enabled       = $false
+    foreach ($pdef in $script:IconPatternList) { [void]$cbPattern.Items.Add($pdef.Name) }
+    $cbPattern.SelectedIndex = 0
+    $dlg.Controls.Add($cbPattern)
+
+    $preview = New-Object System.Windows.Forms.Panel
+    $preview.Location    = New-Object System.Drawing.Point(24, 122)
+    $preview.Size        = New-Object System.Drawing.Size(612, 298)
+    $preview.BackColor   = [System.Drawing.Color]::FromArgb(246, 248, 251)
+    $preview.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $preview.Add_Paint({
+        param($s, $e)
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $pw = [int]$s.Width; $ph = [int]$s.Height
+            $st = $script:ArrangeDialogState
+            if ($null -eq $st) { return }
+            $geo = $st.Geo
+            if ($null -eq $geo -or -not $geo.Ok) { return }
+            $cw = [double]$geo.ClientW; $ch = [double]$geo.ClientH
+            if ($cw -le 0 -or $ch -le 0) { return }
+            $pad = 14.0
+            $scale = [Math]::Min(($pw - 2 * $pad) / $cw, ($ph - 2 * $pad) / $ch)
+            if ($scale -le 0) { return }
+            $offX = ($pw - $cw * $scale) / 2.0
+            $offY = ($ph - $ch * $scale) / 2.0
+            $deskBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(226, 233, 244))
+            $g.FillRectangle($deskBrush, [single]$offX, [single]$offY, [single]($cw * $scale), [single]($ch * $scale))
+            $deskBrush.Dispose()
+            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(203, 213, 225), 1)
+            $g.DrawRectangle($pen, [single]$offX, [single]$offY, [single]($cw * $scale), [single]($ch * $scale))
+            $pen.Dispose()
+
+            $plan = $st.Plan
+            if ($null -eq $plan -or -not $plan.Ok) { return }
+            $sx = [double]$geo.StepX * $scale; $sy = [double]$geo.StepY * $scale
+            $dia = [Math]::Max(4.0, [Math]::Min($sx, $sy) * 0.52)
+            $rad = $dia / 2.0
+            $lastColor = $null
+            $brush = $null
+            foreach ($m in $plan.Moves) {
+                $col = $m.Color
+                if ($null -eq $col) { $col = $script:C.Accent }
+                if ($null -eq $lastColor -or $col -ne $lastColor) {
+                    if ($brush) { $brush.Dispose() }
+                    $brush = New-Object System.Drawing.SolidBrush($col)
+                    $lastColor = $col
+                }
+                $cx = $offX + (([double]$m.ToX + [double]$geo.StepX / 2.0) * $scale)
+                $cy = $offY + (([double]$m.ToY + [double]$geo.StepY / 2.0) * $scale)
+                $g.FillEllipse($brush, [single]($cx - $rad), [single]($cy - $rad), [single]$dia, [single]$dia)
+            }
+            if ($brush) { $brush.Dispose() }
+        } catch { }
+    })
+    $dlg.Controls.Add($preview)
+
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.Location  = New-Object System.Drawing.Point(24, 430)
+    $lblInfo.Size      = New-Object System.Drawing.Size(612, 52)
+    $lblInfo.Font      = New-UiFont 9.5
+    $lblInfo.ForeColor = $script:C.Text
+    $lblInfo.BackColor = [System.Drawing.Color]::Transparent
+    $dlg.Controls.Add($lblInfo)
+
+    $lblStatus = New-Object System.Windows.Forms.Label
+    $lblStatus.Location  = New-Object System.Drawing.Point(24, 492)
+    $lblStatus.Size      = New-Object System.Drawing.Size(612, 22)
+    $lblStatus.Font      = New-UiFont 9
+    $lblStatus.ForeColor = $script:C.Sub
+    $lblStatus.BackColor = [System.Drawing.Color]::Transparent
+    $dlg.Controls.Add($lblStatus)
+
+    $btnApply = New-FlatButton -Text '应用排列' -Width 120 -Primary
+    $btnApply.Location = New-Object System.Drawing.Point(512, 532)
+    $dlg.Controls.Add($btnApply)
+
+    $btnUndo = New-FlatButton -Text '撤销上次整理' -Width 124
+    $btnUndo.Location = New-Object System.Drawing.Point(374, 532)
+    $btnUndo.Enabled  = ($null -ne $script:LastIconArrangeUndo)
+    $dlg.Controls.Add($btnUndo)
+
+    $btnClose = New-FlatButton -Text '关闭' -Width 84
+    $btnClose.Location     = New-Object System.Drawing.Point(280, 532)
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnClose)
+    $dlg.CancelButton = $btnClose
+
+    $script:ArrangeDialogState = @{ Geo = $null; Mode = 'group'; Pattern = 'grid'; Plan = $null; Desc = '' }
+
+    function Update-ArrangePreview {
+        $st = $script:ArrangeDialogState
+        $geo = $st.Geo
+        if ($null -eq $geo -or -not $geo.Ok) {
+            $plan = @{ Ok = $false; Message = $(if ($geo -and $geo.Message) { $geo.Message } else { '读不到桌面图标' }); Moves = @(); Info = ''; Legend = @(); Desc = '' }
+        } elseif ($st.Mode -eq 'group') {
+            $plan = New-GroupArrangePlan -Geo $geo
+        } else {
+            $plan = New-PatternArrangePlan -Geo $geo -Pattern $st.Pattern
+        }
+        $st.Plan = $plan
+        $lblStatus.Text = ''
+        $lblStatus.ForeColor = $script:C.Sub
+        if ($plan.Ok) {
+            $btnApply.Enabled = $true
+            $text = $plan.Info
+            $legendParts = @()
+            foreach ($lg in $plan.Legend) { $legendParts += ('{0} {1}' -f $lg.Name, $lg.Count) }
+            if ($legendParts.Count -gt 0) {
+                $text = $text + [Environment]::NewLine + ($legendParts -join ' · ')
+            } elseif ($st.Mode -eq 'pattern' -and $plan.Desc) {
+                $text = $text + [Environment]::NewLine + $plan.Desc
+            }
+            $lblInfo.Text = $text
+        } else {
+            $btnApply.Enabled = $false
+            $lblInfo.Text = ''
+            $lblStatus.ForeColor = $script:C.Danger
+            $lblStatus.Text = $plan.Message
+        }
+        $preview.Invalidate()
+    }
+
+    $rbGroup.Add_CheckedChanged({
+        if ($rbGroup.Checked) {
+            $script:ArrangeDialogState.Mode = 'group'
+            $cbPattern.Enabled = $false
+            Update-ArrangePreview
+        }
+    })
+    $rbPattern.Add_CheckedChanged({
+        if ($rbPattern.Checked) {
+            $script:ArrangeDialogState.Mode = 'pattern'
+            $cbPattern.Enabled = $true
+            Update-ArrangePreview
+        }
+    })
+    $cbPattern.Add_SelectedIndexChanged({
+        if ($cbPattern.SelectedIndex -ge 0 -and $cbPattern.SelectedIndex -lt $script:IconPatternList.Count) {
+            $script:ArrangeDialogState.Pattern = $script:IconPatternList[$cbPattern.SelectedIndex].Key
+            if ($rbPattern.Checked) { Update-ArrangePreview }
+        }
+    })
+
+    $btnApply.Add_Click({
+        $st = $script:ArrangeDialogState
+        if ($null -eq $st.Plan -or -not $st.Plan.Ok) { return }
+        $moves = @($st.Plan.Moves)
+        if ($moves.Count -eq 0) {
+            $lblStatus.ForeColor = $script:C.Sub
+            $lblStatus.Text = '桌面上没有可排列的图标。'
+            return
+        }
+        $needMove = @($moves | Where-Object { $_.FromX -ne $_.ToX -or $_.FromY -ne $_.ToY }).Count
+
+        $undo = @()
+        foreach ($m in $moves) {
+            if ($m.FromX -ne $m.ToX -or $m.FromY -ne $m.ToY) {
+                $undo += [pscustomobject]@{ Idx = $m.Idx; X = $m.FromX; Y = $m.FromY; Name = $m.Name }
+            }
+        }
+        $dlg.UseWaitCursor = $true
+        $btnApply.Enabled = $false
+        $btnUndo.Enabled = $false
+        $lblInfo.Text = ''
+        $lblStatus.ForeColor = $script:C.Sub
+        $lblStatus.Text = '正在排列桌面图标…'
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $ok = $false; $msg = ''
+        try {
+            $res = Invoke-DeskIconMoves -Moves $moves
+            if ($res.Ok) { $ok = $true } else { $msg = [string]$res.Message }
+        } catch {
+            $ok = $false; $msg = $_.Exception.Message
+        } finally {
+            $dlg.UseWaitCursor = $false
+        }
+        # 只要动过图标就记下撤销快照（哪怕只动了一部分，也能撤回去）
+        if ($undo.Count -gt 0 -and $needMove -gt 0) { $script:LastIconArrangeUndo = $undo }
+        elseif ($needMove -eq 0) { $script:LastIconArrangeUndo = $null }
+
+        $script:ArrangeDialogState.Geo = Get-DesktopIconGeo
+        Update-ArrangePreview
+        if ($ok) {
+            $lblStatus.ForeColor = $script:C.Good
+            if ($needMove -gt 0) { $lblStatus.Text = ('已排列 {0} 个图标。' -f $needMove) }
+            else { $lblStatus.Text = '图标已经排好了，无需移动。' }
+        } else {
+            $lblStatus.ForeColor = $script:C.Danger
+            $lblStatus.Text = '排列失败：' + $msg
+        }
+        $btnUndo.Enabled = ($null -ne $script:LastIconArrangeUndo)
+        $btnApply.Enabled = ($st.Plan -and $st.Plan.Ok)
+    })
+
+    $btnUndo.Add_Click({
+        $undoRaw = $script:LastIconArrangeUndo
+        if ($null -eq $undoRaw) { $undo = @() } else { $undo = @($undoRaw) }
+        if ($undo.Count -eq 0) {
+            $btnUndo.Enabled = $false
+            $lblStatus.ForeColor = $script:C.Sub
+            $lblStatus.Text = '没有可撤销的整理记录。'
+            return
+        }
+        $dlg.UseWaitCursor = $true
+        $btnUndo.Enabled = $false
+        $btnApply.Enabled = $false
+        $lblStatus.ForeColor = $script:C.Sub
+        $lblStatus.Text = '正在撤销上次整理…'
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $ok = $false; $msg = ''; $missing = 0; $matched = 0
+        try {
+            $geo = Get-DesktopIconGeo
+            if (-not $geo.Ok) {
+                $msg = $(if ($geo.Message) { $geo.Message } else { '读不到桌面图标' })
+            } else {
+                $byName = @{}
+                foreach ($it in $geo.Items) {
+                    $k = $it.Name.ToLowerInvariant()
+                    if (-not $byName.ContainsKey($k)) { $byName[$k] = $it }
+                }
+                $moves = New-Object System.Collections.Generic.List[object]
+                foreach ($u in $undo) {
+                    $k = [string]$u.Name
+                    if ($null -eq $k) { $k = '' }
+                    $k = $k.ToLowerInvariant()
+                    $it = $null
+                    if ($k -and $byName.ContainsKey($k)) { $it = $byName[$k] }
+                    if ($null -eq $it) { $missing++; continue }
+                    $matched++
+                    if ($it.X -eq $u.X -and $it.Y -eq $u.Y) { continue }
+                    $moves.Add([pscustomobject]@{
+                        Idx = $it.Idx; FromX = $it.X; FromY = $it.Y; ToX = [int]$u.X; ToY = [int]$u.Y
+                        Name = $it.Name; Category = $it.Category; Color = $script:C.Sub
+                    })
+                }
+                if ($matched -eq 0) {
+                    $msg = '上次整理过的图标已不在桌面上，无法撤销'
+                } elseif ($moves.Count -eq 0) {
+                    $ok = $true
+                } else {
+                    $res = Invoke-DeskIconMoves -Moves $moves.ToArray()
+                    $ok = [bool]$res.Ok
+                    if (-not $ok) { $msg = [string]$res.Message }
+                }
+            }
+        } catch {
+            $ok = $false; $msg = $_.Exception.Message
+        } finally {
+            $dlg.UseWaitCursor = $false
+        }
+        if ($ok -or $matched -eq 0) { $script:LastIconArrangeUndo = $null }
+
+        $script:ArrangeDialogState.Geo = Get-DesktopIconGeo
+        Update-ArrangePreview
+        $btnUndo.Enabled = ($null -ne $script:LastIconArrangeUndo)
+        $btnApply.Enabled = ($script:ArrangeDialogState.Plan -and $script:ArrangeDialogState.Plan.Ok)
+        if ($ok) {
+            $lblStatus.ForeColor = $script:C.Good
+            if ($missing -gt 0) { $lblStatus.Text = ('已撤销上次整理（{0} 个图标后来消失了，已跳过）。' -f $missing) }
+            else { $lblStatus.Text = '已撤销上次整理，图标回到整理前的位置。' }
+        } else {
+            $lblStatus.ForeColor = $script:C.Danger
+            $lblStatus.Text = '撤销失败：' + $msg
+        }
+    })
+
+    # 打开时先读一次桌面布局，算好预览
+    $script:ArrangeDialogState.Geo = Get-DesktopIconGeo
+    Update-ArrangePreview
+    [void]$dlg.ShowDialog($Owner)
+    $dlg.Dispose()
+}
+
 # ============================ 主界面 ============================
 function Show-CleanupWindow {
     param(
@@ -609,7 +1671,7 @@ function Show-CleanupWindow {
     $form = New-Object System.Windows.Forms.Form
     $form.Text             = '桌面清理助手'
     $form.ClientSize       = New-Object System.Drawing.Size(1000, 700)
-    $form.MinimumSize      = New-Object System.Drawing.Size(900, 600)
+    $form.MinimumSize      = New-Object System.Drawing.Size(1000, 600)
     $form.StartPosition    = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.BackColor        = $script:C.Bg
     $form.Font             = New-UiFont 9
@@ -749,21 +1811,25 @@ function Show-CleanupWindow {
     $btnStop.Visible = $false
     $toolbar.Controls.Add($btnStop)
 
-    $btnRestore = New-FlatButton -Text '恢复默认勾选' -Width 94
-    $btnRestore.Location = New-Object System.Drawing.Point(890, 13)
+    $btnRestore = New-FlatButton -Text '恢复默认勾选' -Width 86
+    $btnRestore.Location = New-Object System.Drawing.Point(814, 13)
     $toolbar.Controls.Add($btnRestore)
 
-    $btnInvert = New-FlatButton -Text '反选' -Width 64
-    $btnInvert.Location = New-Object System.Drawing.Point(818, 13)
+    $btnInvert = New-FlatButton -Text '反选' -Width 56
+    $btnInvert.Location = New-Object System.Drawing.Point(750, 13)
     $toolbar.Controls.Add($btnInvert)
 
-    $btnNone = New-FlatButton -Text '全不选' -Width 72
-    $btnNone.Location = New-Object System.Drawing.Point(738, 13)
+    $btnNone = New-FlatButton -Text '全不选' -Width 64
+    $btnNone.Location = New-Object System.Drawing.Point(678, 13)
     $toolbar.Controls.Add($btnNone)
 
-    $btnAll = New-FlatButton -Text '全选' -Width 64
-    $btnAll.Location = New-Object System.Drawing.Point(666, 13)
+    $btnAll = New-FlatButton -Text '全选' -Width 56
+    $btnAll.Location = New-Object System.Drawing.Point(614, 13)
     $toolbar.Controls.Add($btnAll)
+
+    $btnArrange = New-FlatButton -Text '整理图标' -Width 76
+    $btnArrange.Location = New-Object System.Drawing.Point(908, 13)
+    $toolbar.Controls.Add($btnArrange)
 
     # ---------- 底部操作栏 ----------
     $footer = New-Object System.Windows.Forms.Panel
@@ -1053,6 +2119,7 @@ function Show-CleanupWindow {
         foreach ($it in $lv.Items) { $it.Checked = ($it.Tag.Tier -eq 'A') }
         Update-Status
     })
+    $btnArrange.Add_Click({ Show-ArrangeDialog -Owner $form })
 
     $btnDelete.Add_Click({
         $targets = @()

@@ -33,12 +33,15 @@
 | 🎨 **自带图标** | 同一枚 logo 贯穿：桌面快捷方式、窗口标题栏、**任务栏按钮**、**界面左上角标题区**，弹窗标题栏也一致 |
 | 📄 **操作留痕** | 每次清理都会在桌面根目录生成一份日志，记录删除方式与文件清单 |
 | 🧲 **自动补齐** | 删除完成后自动把桌面剩余图标按原网格排紧，补齐被删文件留下的空位（底栏勾选，默认开启） |
+| 🧩 **图标整理** | 工具栏「整理图标」：按类型归类分区，或按 7 种固定图案（网格 / 环形 / 心形 / 星形 / 菱形 / 对角线 / 分栏）排列，实时预览，可一键撤销上次整理 |
 
 ### 📸 界面预览
 
 | 主界面 | 删除确认 |
 |---|---|
 | ![主界面](screenshots/main-window.png) | ![删除确认](screenshots/confirm-dialog.png) |
+| **图标整理 · 按类型归类分区** | **图标整理 · 按图案排列** |
+| ![图标整理](screenshots/arrange-dialog.png) | ![按图案排列](screenshots/arrange-pattern.png) |
 
 <p align="center">
   <img src="screenshots/icon.png" width="96" alt="应用图标" />
@@ -94,7 +97,11 @@ powershell -ExecutionPolicy Bypass -STA -File .\src\DesktopCleanup.ps1
 4. 想连回收站都不经过？勾选顶部「彻底删除」——主按钮会变成红色的 **「永久删除所选文件」**
 5. 底栏的「删除后自动排列图标补齐缺口」默认已勾选：清理完成后，桌面剩余图标会按原来的行列自动排紧，
    填掉被删文件留下的空位；不想让图标移动就取消勾选
-6. 点击主按钮，确认弹窗后完成清理
+6. 想整理桌面图标时，点工具栏右侧的 **「整理图标」**：
+   - **按类型归类分区**：文件夹 / 快捷方式 / 文档表格 / 图片音视频 / 压缩包程序 / 其他 各自成块，类别与类别之间空一列
+   - **按图案排列**：网格、环形、心形、星形、菱形、对角线、分栏，共 7 种固定图案
+   - 弹窗里会实时预览最终效果；点「应用排列」生效，不满意可点「撤销上次整理」还原（仅本次运行期间有效）
+7. 点击主按钮，确认弹窗后完成清理
 
 ### 🔍 判定规则：什么算「一个月没打开过」
 
@@ -122,6 +129,7 @@ powershell -ExecutionPolicy Bypass -STA -File .\src\DesktopCleanup.ps1
 - 清理前会检查文件是否被占用，被占用的文件会自动跳过并记入日志。
 - 每次清理都会在**桌面根目录**生成一份 `桌面清理助手-清理日志-*.txt`，记录每个文件的方式、时间与结果。
 - 「删除后自动排列图标补齐缺口」只调整**桌面图标的位置**，不会改动任何文件内容，也不会增删图标；取消勾选后桌面保持原样。
+- 「整理图标」同样只调整**桌面图标的位置**，不改动任何文件内容，也不会增删图标；「撤销上次整理」只保存在本次程序运行期间，关闭程序后不再保留。
 - 本工具**只扫描当前用户自己的桌面**，不会碰其它用户目录与系统目录。
 
 ### ❓ 故障排查
@@ -157,6 +165,8 @@ desktop-cleanup-assistant/
 ├── screenshots/
 │   ├── main-window.png
 │   ├── confirm-dialog.png
+│   ├── arrange-dialog.png
+│   ├── arrange-pattern.png
 │   └── icon.png
 ├── LICENSE
 └── README.md
@@ -185,12 +195,15 @@ desktop-cleanup-assistant/
 | 🎨 **Branded icon** | One logo everywhere: desktop shortcut, window title bar, **taskbar button**, **the app header**, and dialog title bars |
 | 📄 **Audit log** | Every cleanup writes a log file to the desktop root |
 | 🧲 **Automatic gap filling** | After a cleanup, remaining desktop icons are re-packed into the existing grid so deleted files leave no holes (footer option, on by default) |
+| 🧩 **Icon organizer** | Toolbar button "整理图标": group icons into category blocks, or arrange them into 7 fixed patterns (grid / ring / heart / star / diamond / diagonal / columns), with live preview and one-step undo of the last arrangement |
 
 ### 📸 Screenshots
 
 | Main window | Confirmation dialog |
 |---|---|
 | ![Main window](screenshots/main-window.png) | ![Confirmation](screenshots/confirm-dialog.png) |
+| **Icon organizer · grouped by type** | **Icon organizer · fixed pattern** |
+| ![Icon organizer](screenshots/arrange-dialog.png) | ![Pattern layout](screenshots/arrange-pattern.png) |
 
 ### 🖥️ Requirements
 
@@ -228,6 +241,8 @@ supporting files visible, or `-Uninstall` to remove everything again (your own f
 - A `桌面清理助手-清理日志-*.txt` report is written to the desktop root after every cleanup.
 - "删除后自动排列图标补齐缺口" (auto-arrange to fill gaps) only moves **desktop icon positions** — it never
   touches file contents and never adds or removes icons. Untick it to leave the layout untouched.
+- "整理图标" (Icon organizer) likewise only moves **desktop icon positions** — it never touches file contents
+  and never adds or removes icons. "撤销上次整理" (undo) is kept in memory for the current run only.
 - Only the current user's own desktop is ever scanned.
 
 ### ❓ Troubleshooting
